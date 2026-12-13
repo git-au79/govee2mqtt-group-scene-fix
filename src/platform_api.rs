@@ -166,20 +166,10 @@ impl GoveeApiClient {
                 allow_stale: true,
             },
             async {
-                let url = endpoint("/router/api/v1/device/diy-scenes");
-                let request = GetDeviceScenesRequest {
-                    request_id: "uuid".to_string(),
-                    payload: GetDeviceScenesPayload {
-                        sku: device.sku.to_string(),
-                        device: device.device.to_string(),
-                    },
-                };
-
-                let resp: GetDeviceScenesResponse = self
-                    .request_with_json_response(Method::POST, url, &request)
+                let capabilities = self
+                    .request_scene_list("/router/api/v1/device/diy-scenes", device)
                     .await?;
-
-                Ok(CacheComputeResult::Value(resp.payload.capabilities))
+                Ok(CacheComputeResult::Value(capabilities))
             },
         )
         .await
@@ -204,23 +194,40 @@ impl GoveeApiClient {
                 allow_stale: true,
             },
             async {
-                let url = endpoint("/router/api/v1/device/scenes");
-                let request = GetDeviceScenesRequest {
-                    request_id: "uuid".to_string(),
-                    payload: GetDeviceScenesPayload {
-                        sku: device.sku.to_string(),
-                        device: device.device.to_string(),
-                    },
-                };
-
-                let resp: GetDeviceScenesResponse = self
-                    .request_with_json_response(Method::POST, url, &request)
+                let capabilities = self
+                    .request_scene_list("/router/api/v1/device/scenes", device)
                     .await?;
-
-                Ok(CacheComputeResult::Value(resp.payload.capabilities))
+                Ok(CacheComputeResult::Value(capabilities))
             },
         )
         .await
+    }
+
+    async fn request_scene_list(
+        &self,
+        path: &str,
+        device: &HttpDeviceInfo,
+    ) -> anyhow::Result<Vec<DeviceCapability>> {
+        let request = GetDeviceScenesRequest {
+            request_id: "uuid".to_string(),
+            payload: GetDeviceScenesPayload {
+                sku: device.sku.clone(),
+                device: device.device.clone(),
+            },
+        };
+
+        let response: anyhow::Result<GetDeviceScenesResponse> = self
+            .request_with_json_response(Method::POST, endpoint(path), &request)
+            .await;
+
+        match response {
+            Ok(response) => Ok(response.payload.capabilities),
+            Err(error) if group_scene_list_unavailable(&device.sku, &device.device, &error) => {
+                log::debug!("No scenes from {path} for group {}", device.device);
+                Ok(Vec::new())
+            }
+            Err(error) => Err(error),
+        }
     }
 
     pub async fn get_scene_caps(
@@ -982,7 +989,7 @@ pub fn from_json<T: serde::de::DeserializeOwned, S: AsRef<[u8]>>(text: S) -> any
 #[derive(Deserialize, Debug)]
 struct EmbeddedRequestStatus {
     #[serde(alias = "msg")]
-    message: String,
+    message: Option<String>,
     #[serde(alias = "code")]
     status: u16,
 }
@@ -992,6 +999,7 @@ struct EmbeddedRequestStatus {
 pub struct HttpRequestFailed {
     status: reqwest::StatusCode,
     content: String,
+    body: Vec<u8>,
 }
 
 impl HttpRequestFailed {
@@ -999,6 +1007,32 @@ impl HttpRequestFailed {
     pub fn from_err(err: &anyhow::Error) -> Option<&Self> {
         err.root_cause().downcast_ref::<Self>()
     }
+}
+
+// The API can list group pseudo-devices but reject their scene endpoints.
+fn group_scene_list_unavailable(sku: &str, device: &str, error: &anyhow::Error) -> bool {
+    if !matches!(sku, "GeneralGroup" | "SameModeGroup") {
+        return false;
+    }
+    let Some(error) = HttpRequestFailed::from_err(error) else {
+        return false;
+    };
+    if error.status != reqwest::StatusCode::BAD_REQUEST {
+        return false;
+    }
+    let Ok(body) = serde_json::from_slice::<JsonValue>(&error.body) else {
+        return false;
+    };
+    body["payload"]["sku"].as_str() == Some(sku)
+        && body["payload"]["device"].as_str() == Some(device)
+        && match body.get("msg").or_else(|| body.get("message")) {
+            None | Some(JsonValue::Null) => true,
+            Some(JsonValue::String(message)) => matches!(
+                message.as_str(),
+                "devices not exist" | "devices not support this instance" | "scene not supported"
+            ),
+            _ => false,
+        }
 }
 
 pub async fn json_body<T: serde::de::DeserializeOwned>(
@@ -1011,6 +1045,7 @@ pub async fn json_body<T: serde::de::DeserializeOwned>(
         .with_context(|| format!("read {url} response body"))?;
 
     if let Ok(status) = from_json::<EmbeddedRequestStatus, _>(&data) {
+        let message = status.message.as_deref().unwrap_or("");
         if status.status != reqwest::StatusCode::OK.as_u16() {
             if let Ok(code) = reqwest::StatusCode::from_u16(status.status) {
                 return Err(HttpRequestFailed {
@@ -1018,8 +1053,8 @@ pub async fn json_body<T: serde::de::DeserializeOwned>(
                     content: format!(
                         "Request to {url} failed with code {code} {message}. Full response: {}",
                         String::from_utf8_lossy(&data),
-                        message = status.message
                     ),
+                    body: data.to_vec(),
                 })
                 .with_context(|| format!("parsing {url} response"));
             }
@@ -1028,7 +1063,6 @@ pub async fn json_body<T: serde::de::DeserializeOwned>(
                 "Request to {url} failed with status={status} {message}. Full response was: {}",
                 String::from_utf8_lossy(&data),
                 status = status.status,
-                message = status.message,
             );
         }
     }
@@ -1109,6 +1143,32 @@ impl GoveeApiClient {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn group_scene_list_handles_only_matching_unsupported_group_errors() {
+        for message in [JsonValue::Null, json!("devices not exist"), json!("scene not supported")] {
+            let error = anyhow::Error::new(HttpRequestFailed {
+                status: reqwest::StatusCode::BAD_REQUEST,
+                content: String::new(),
+                body: serde_json::to_vec(&json!({
+                    "code": 400,
+                    "msg": message,
+                    "payload": {"sku": "GeneralGroup", "device": "1234"},
+                }))
+                .unwrap(),
+            });
+            assert!(group_scene_list_unavailable("GeneralGroup", "1234", &error));
+            assert!(!group_scene_list_unavailable("GeneralGroup", "5678", &error));
+            assert!(!group_scene_list_unavailable("H7075", "1234", &error));
+        }
+        let body = br#"{"code":400,"msg":"invalid API key","payload":{"sku":"GeneralGroup","device":"1234"}}"#;
+        let error = anyhow::Error::new(HttpRequestFailed {
+            status: reqwest::StatusCode::BAD_REQUEST,
+            content: String::new(),
+            body: body.to_vec(),
+        });
+        assert!(!group_scene_list_unavailable("GeneralGroup", "1234", &error));
+    }
 
     const SCENE_LIST: &str = include_str!("../test-data/scenes.json");
 
