@@ -4,6 +4,18 @@ This repo provides a `govee` executable whose primary purpose is to act
 as a bridge between [Govee](https://govee.com) devices and Home Assistant,
 via the [Home Assistant MQTT Integration](https://www.home-assistant.io/integrations/mqtt/).
 
+## About this fork
+
+This fork of [wez/govee2mqtt](https://github.com/wez/govee2mqtt) contains one
+fix. When Govee rejects a group’s scene-list request, the bridge can finish
+registering devices with Home Assistant.
+
+You may be affected if your Govee devices disappear or stay unavailable after a
+bridge restart. Check the startup log for `GeneralGroup` or `SameModeGroup`,
+a scene-list request returning `400` (such as `devices not exist` or
+`scene not supported`), and `FATAL: hass integration will not function`.
+See [upstream issue #766](https://github.com/wez/govee2mqtt/issues/766).
+
 ## Features
 
 * Robust LAN-first design. Not all of Govee's devices support LAN control,
